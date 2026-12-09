@@ -16,8 +16,6 @@ jobs:
         with:
           ref: dev
           fetch-depth: 0
-      - name: Fetch main
-        run: git fetch origin main:refs/remotes/origin/main --depth=0
       - name: Update README TODO section
         env:
           DRY_RUN: ${{ inputs.dry_run }}
