@@ -1,9 +1,126 @@
-name: Test Dispatch
-on: workflow_dispatch
+name: Update TODO README
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Run extraction and print diff without pushing
+        type: boolean
+        default: false
 permissions:
   contents: write
 jobs:
-  test:
+  update-todo:
     runs-on: ubuntu-latest
     steps:
-      - run: echo hello
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+      - name: Fetch main
+        run: git fetch origin main:refs/remotes/origin/main --depth=0
+      - name: Update README TODO section
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          root = Path.cwd()
+          readme = root / "README.md"
+          title = "### 📝 Complete TODO List"
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True, cwd=root)
+
+          def normalize_comment(comment):
+              comment = comment.strip()
+              if comment.startswith("#"):
+                  comment = comment[1:].strip()
+              comment = re.sub(r"^TODO\s*:?\s*", "", comment, count=1)
+              return comment.strip()
+
+          def extract_todos(path):
+              todos = []
+              text = path.read_text(encoding="utf-8", errors="replace")
+              try:
+                  import io
+                  import tokenize
+                  for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+                      if tok.type == tokenize.COMMENT and "TODO" in tok.string:
+                          todos.append((tok.start[0], normalize_comment(tok.string)))
+              except Exception:
+                  for line_no, line in enumerate(text.splitlines(), 1):
+                      pos = line.find("#")
+                      if pos >= 0 and "TODO" in line[pos:]:
+                          todos.append((line_no, normalize_comment(line[pos + 1:])))
+              return todos
+
+          all_todos = {}
+          for path in root.rglob("*.py"):
+              if any(part in {".git", "__pycache__", ".venv", "venv", "node_modules"} for part in path.parts):
+                  continue
+              rel = path.relative_to(root).as_posix()
+              all_todos[rel] = extract_todos(path)
+
+          changed = set()
+          print("CHANGED PYTHON FILES:")
+          diff = git("diff", "--name-status", "origin/main...HEAD", "--", "*.py")
+          for line in diff.splitlines():
+              print(line)
+              parts = line.split("\t")
+              status = parts[0]
+              if status.startswith(("R", "C")) and len(parts) >= 3:
+                  changed.add(parts[1].replace(os.sep, "/"))
+                  changed.add(parts[2].replace(os.sep, "/"))
+              elif len(parts) >= 2:
+                  changed.add(parts[1].replace(os.sep, "/"))
+          changed = {path for path in changed if path.endswith(".py")}
+
+          lines = readme.read_text(encoding="utf-8").splitlines(keepends=True)
+          start = next(i for i, line in enumerate(lines) if line.strip() == title)
+          end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("## "))
+          entry_re = re.compile(r"^- \[ \] \*\*(.+?):(\d+)\*\* - (.*)$")
+
+          entries = []
+          for line in "".join(lines[start + 1:end]).splitlines():
+              match = entry_re.match(line)
+              if match:
+                  entries.append([match.group(1), int(match.group(2)), match.group(3)])
+          print("EXISTING ENTRIES:", len(entries))
+
+          for path in sorted(changed):
+              entries = [entry for entry in entries if entry[0] != path]
+              current = all_todos.get(path, [])
+              print("REPLACE", path, "with", len(current), "current TODO(s)")
+              for line_no, text in current:
+                  entries.append([path, line_no, text])
+
+          entries.sort(key=lambda entry: (entry[0], entry[1]))
+          entry_lines = [f"- [ ] **{path}:{line_no}** - {text}" for path, line_no, text in entries]
+          new_section = lines[start] + "\n" + "\n".join(entry_lines) + "\n\n"
+          new_lines = lines[:start] + [new_section] + lines[end:]
+          readme.write_text("".join(new_lines), encoding="utf-8")
+
+          print("NEW ENTRIES:", len(entries))
+          print("README DIFF:")
+          print(git("diff", "--", "README.md"))
+
+          if os.environ.get("DRY_RUN", "false").lower() == "true":
+              print("DRY_RUN enabled; restoring README.md")
+              git("checkout", "--", "README.md")
+          PY
+      - name: Commit and push
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "No README changes to commit"
+          else
+            git commit -m "docs: update TODO list from dev changes"
+            git push origin HEAD:dev
+          fi
